@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -27,7 +28,20 @@ def revision():
 
 
 def uv(*args):
-    subprocess.run([UV, "--offline", "--no-config", "--no-python-downloads", *args], check=True)
+    command = [UV, "--offline", "--no-config", "--no-python-downloads", *args]
+    # Forward the transcript as it arrives. Keep only enough overlap for a
+    # diagnostic split between reads, even if uv later prints another error.
+    space = re.compile(rb"no space left on device|os error (?:28|122)\b|\[errno 28\]|disk quota exceeded", re.I)
+    tail, full = b"", False
+    with subprocess.Popen(command, stderr=subprocess.PIPE) as process:
+        while block := process.stderr.read1(65536):
+            sys.stderr.buffer.write(block)
+            sys.stderr.buffer.flush()
+            data = tail + block
+            full = full or bool(space.search(data))
+            tail = data[-32:]
+    if process.returncode:
+        raise SystemExit(44 if full else 41)
 
 
 def compile_requirements(source, destination, *options):
@@ -70,8 +84,12 @@ def main():
         return
     try:
         info = WORK.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
-                or info.st_uid != os.getuid() or info.st_gid != os.getgid()):
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_gid != os.getgid():
+            raise SystemExit(43)
+        # The image's WORKDIR gives /work to the sandbox user, and a fresh volume
+        # copies that owner; only the owner may then use it.
+        WORK.chmod(0o700)
+        if stat.S_IMODE(WORK.lstat().st_mode) != 0o700:
             raise SystemExit(43)
         (WORK / "tmp").mkdir(mode=0o700)
     except OSError:
@@ -102,7 +120,4 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except subprocess.CalledProcessError:
-        raise SystemExit(41) from None
+    main()

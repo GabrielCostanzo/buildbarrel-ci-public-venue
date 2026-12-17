@@ -9,8 +9,6 @@ COPY project/python-package-registry/package/registry-cli/LICENSE /opt/buildbarr
 # The notices say which, and uv's two licence texts travel with its program.
 COPY project/python-package-registry/infrastructure/package-validation/THIRD_PARTY_NOTICES /opt/buildbarrel/THIRD_PARTY_NOTICES
 COPY project/python-package-registry/infrastructure/package-validation/licenses/ /opt/buildbarrel/licenses/
-# Docker copies this directory's owner and mode into each fresh work volume.
-RUN mkdir -p /work && chown 10001:10001 /work && chmod 0700 /work
 USER 10001:10001
 WORKDIR /work
 ENV HOME=/work TMPDIR=/work/tmp UV_CACHE_DIR=/work/cache UV_PYTHON_DOWNLOADS=never UV_OFFLINE=1

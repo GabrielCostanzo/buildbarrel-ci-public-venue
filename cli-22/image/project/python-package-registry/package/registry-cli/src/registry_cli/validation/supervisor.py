@@ -7,11 +7,13 @@ network-less containers. Runner/report credentials never enter those containers.
 from __future__ import annotations
 
 import argparse
+import bz2
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from email.parser import BytesHeaderParser
 import errno
 from functools import partial
+import gzip
 import hashlib
 import io
 import json
@@ -34,8 +36,8 @@ import zipfile
 import zlib
 
 import httpx
-from packaging.requirements import Requirement
-from packaging.specifiers import SpecifierSet
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.tags import parse_tag
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
@@ -81,11 +83,20 @@ class SupervisorError(Exception):
 class InputRefused(SupervisorError):
     """The supervisor cannot stage these inputs on this runner."""
 
+    def __init__(self, message, *, output=b""):
+        # Bounded uv output belongs in the evidence digest only, never in str(exc).
+        super().__init__(message)
+        self.output = output
 
-def _check_file_size(file, size):
+
+class DependencyFailure(SupervisorError):
+    """Only an established dependency failure may be charged to the package."""
+
+
+def _check_file_size(size):
     if size > MAX_FILE:
         raise InputRefused(
-            f"Validation input {file.filename} exceeds the mirror's one-file limit "
+            "Validation input exceeds the mirror's one-file limit "
             f"({size} bytes observed, {MAX_FILE} bytes allowed). Choose a smaller distribution.")
 
 
@@ -134,7 +145,7 @@ class InputBudget:
     def reserve(self, files):
         for file in files:
             if file.size_bytes is not None:
-                _check_file_size(file, file.size_bytes)
+                _check_file_size(file.size_bytes)
                 self.total += file.size_bytes
         self._check_total(self.total)
 
@@ -142,13 +153,18 @@ class InputBudget:
         _check_space("inputs exceed this attempt's total limit", total, self.limit)
 
     def check(self, file, size):
-        _check_file_size(file, size)
+        _check_file_size(size)
         # Replace this file's reservation with its response size, never charge both.
         self._check_total(self.total - (file.size_bytes or 0) + size)
 
     def check_install(self, inputs, expanded):
-        # Resolve volumes have gone. Only a shared disk gets the downloads back.
-        available = _free(self.disk) - DISK_RESERVE + (self.total if self.shared else 0)
+        # The install copy must fit before the downloads can be deleted.
+        available = max(0, _free(self.disk) - DISK_RESERVE)
+        _check_space("input copy exceeds the disk limit", inputs, available)
+        if expanded is None:
+            return
+        if self.shared:
+            available += self.total
         limit = max(0, min(self.available, available))
         work = expanded + INSTALL_MARGIN
         _check_space("install exceeds the work space limit", work, MAX_WORK, "Choose smaller distributions.")
@@ -263,6 +279,8 @@ class Registry:
             for block in response.iter_bytes():
                 if len(data) + len(block) > MAX_SUPERVISOR_DOCUMENT_BYTES:
                     raise SupervisorError("Registry response exceeded its bound.")
+                if method == "GET":
+                    self.heartbeat()
                 data.extend(block)
             try:
                 return json.loads(data, parse_constant=_not_json)
@@ -308,10 +326,11 @@ class Registry:
         budget = self.input_budget or InputBudget(path.parent, [file])
         suffix = f"/attempts/{self.attempt_id}/files/{quote(file.normalized_name, safe='')}/{file.sha256}/{quote(file.filename, safe='')}"
         digest, size = hashlib.sha256(), 0
+        self.heartbeat()
         with self.client.stream("GET", self.root + suffix, headers=self._auth()) as response:
             if response.status_code == 413 and response.headers.get("X-Registry-Refusal") == "public_file_too_large":
                 raise InputRefused(
-                    f"Registry refused a validation input (HTTP 413). {file.filename} exceeds the mirror's "
+                    "Registry refused a validation input (HTTP 413). It exceeds the mirror's "
                     "one-file limit. Choose a smaller distribution.")
             if response.status_code != 200:
                 raise SupervisorError(f"Registry refused a validation input (HTTP {response.status_code}).")
@@ -332,6 +351,7 @@ class Registry:
                     digest.update(block)
                     stream.write(block)
                     self.progress.show("download", size, total)
+        self.heartbeat()
         if digest.hexdigest() != file.sha256 or (file.size_bytes is not None and size != file.size_bytes):
             raise SupervisorError("Validation input digest or size disagrees with its manifest.")
         return size
@@ -379,6 +399,62 @@ class InputStream:
 
 
 @contextmanager
+def _defer_stop():
+    """Deliver cancellation after acquiring the client or cleaning up its resources."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending = []
+    previous = {}
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, lambda number, frame: pending.append(number))
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        if pending:
+            # Unwind any outer volume scopes even outside the CLI, where the
+            # default SIGTERM handler would terminate the process immediately.
+            _stop(pending[0], None)
+
+
+def _remove(command, timeout=10):
+    try:
+        return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=timeout).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _cleanup(name, *, volume=False):
+    # --rm can already have removed the container. A volume can remain busy
+    # briefly even after the daemon has acknowledged container removal.
+    kind = "volume" if volume else "container"
+    command = ["docker", "volume", "rm", name] if volume else ["docker", "rm", "--force", name]
+    deadline = time.monotonic() + 10
+    for _ in range(50):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if _remove(command, remaining):
+            return
+        if not volume or time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    # Only a successful empty listing proves absence after a failed removal.
+    listing = ["docker", kind, "ls", "--filter", "name=" + name, "--format", "{{.Name}}" if volume else "{{.Names}}"]
+    if not volume:
+        listing.append("--all")
+    with suppress(OSError, subprocess.SubprocessError):
+        result = subprocess.run(listing, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1)
+        if result.returncode == 0 and not result.stdout.strip():
+            return
+    with suppress(OSError, ValueError):
+        print(f"Warning: could not confirm removal of validation {kind} {name}.", file=sys.stderr, flush=True)
+
+
+@contextmanager
 def _volume():
     name = "buildbarrel-validation-" + uuid.uuid4().hex
     try:
@@ -386,12 +462,8 @@ def _volume():
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         yield name
     finally:
-        # A volume left behind is this host's cleanup, never the attempt's result.
-        try:
-            subprocess.run(["docker", "volume", "rm", name], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=30)
-        except subprocess.SubprocessError:
-            pass
+        with _defer_stop():
+            _cleanup(name, volume=True)
 
 
 def _docker_disk():
@@ -408,23 +480,65 @@ def _docker_disk():
 
 
 class WorkSpace:
-    def __init__(self, disk):
+    def __init__(self, disk, archive=None):
         self.disk = disk
         self.start = _free(disk)
-        self.limit = min(MAX_WORK, max(0, self.start - DISK_RESERVE))
-        self.peak = 0
-        self.check()
+        self.lowest = self.start
+        self.limit = max(0, self.start - DISK_RESERVE)
+        if archive:
+            _check_space("input copy exceeds the disk limit", archive.total, self.limit)
+        else:
+            self.limit = min(MAX_WORK, self.limit)
+        _check_space("disk reserve is unavailable", DISK_RESERVE, self.start)
+        self.finished = threading.Event()
+        self.error = None
 
-    def check(self, *, failed=False):
+    def sample(self):
         free = _free(self.disk)
-        self.peak = max(self.peak, self.start - free)
-        _check_space("work space exceeded its limit", self.peak, self.limit,
+        self.lowest = min(self.lowest, free)
+        _check_space("work space exceeded its limit", self.start - free, self.limit,
                      "Reduce work space usage." if self.limit == MAX_WORK else "Use a runner with more free disk space.")
-        _check_space("disk reserve is unavailable", DISK_RESERVE, free)
-        if failed and self.start - self.peak <= DISK_RESERVE + LOW_SPACE:
+
+    def watch(self, name):
+        # No lease or other registry I/O on this thread, including during a stop.
+        try:
+            while not self.finished.wait(0.2):
+                self.sample()
+            self.sample()
+        except InputRefused as exc:
+            self.error = exc
+            _remove(["docker", "rm", "--force", name])
+
+    @contextmanager
+    def monitor(self, name, process):
+        thread = threading.Thread(target=self.watch, args=(name,), daemon=True)
+        try:
+            thread.start()
+            yield
+        finally:
+            with _defer_stop():
+                self.finished.set()
+                if thread.ident is not None:
+                    thread.join()
+        if self.error:
+            raise self.error
+        if process.returncode and self.lowest <= DISK_RESERVE + LOW_SPACE:
             raise InputRefused("Validation failed near the disk reserve "
-                               f"({self.start - self.peak} bytes free, {DISK_RESERVE} bytes reserved). "
+                               f"({self.lowest} bytes free, {DISK_RESERVE} bytes reserved). "
                                "Use a runner with more free disk space.")
+
+
+def _check_result(action, code, output):
+    if not isinstance(output, bytes) or len(output) > MAX_OUTPUT:
+        raise SupervisorError("Validation sandbox output is invalid or exceeded its bound.")
+    if action not in {"resolve", "install"}:
+        return
+    if code == 43:
+        raise InputRefused("Validation work space is not private and writable by the sandbox user.")
+    if code == 44:
+        raise InputRefused("Validation sandbox ran out of disk space. Check Docker storage and quotas.", output=output)
+    if type(code) is not int or code not in ((0, 41, 42) if action == "install" else (0, 41)):
+        raise InputRefused("Validation sandbox stopped unexpectedly. Check Docker and the 4 GiB memory limit.")
 
 
 class DockerSandbox:
@@ -485,67 +599,64 @@ class DockerSandbox:
         return command + [self.approved.image, "/usr/local/bin/python", "-I", "/opt/buildbarrel/sandbox.py", action]
 
     def run(self, action, volume=None, *, archive=None, timeout=600):
+        disk = self.docker_root or Path(tempfile.gettempdir())
         if action in {"resolve", "install"}:
             with _volume() as name:
-                work = WorkSpace(self.docker_root or Path(tempfile.gettempdir()))
-                return self._run(name, action, volume, timeout, work=work)
+                return self._run(name, action, volume, timeout, work=WorkSpace(disk))
         name = "buildbarrel-validation-" + uuid.uuid4().hex
-        return self._run(name, action, volume, timeout, archive=archive)
+        work = WorkSpace(disk, archive) if archive else None
+        return self._run(name, action, volume, timeout, archive=archive, work=work)
 
     def _run(self, name, action, volume, timeout, *, archive=None, work=None):
         command = self.command(name, action, volume, ingest=archive is not None)
         # Bounded files, not pipes: package output cannot deadlock the supervisor
         # or exhaust its memory. No package text is printed to the operator shell.
         with tempfile.TemporaryFile() as output:
-            process = subprocess.Popen(command, stdin=subprocess.PIPE if archive else subprocess.DEVNULL,
-                                       stdout=output, stderr=output)
-            start = time.monotonic()
-            writer = None
+            process = writer = None
             try:
-                if archive:
-                    writer = threading.Thread(target=archive.write, args=(process.stdin,), daemon=True)
-                    writer.start()
-                while process.poll() is None:
-                    if work:
-                        work.check()
-                    self.heartbeat()
-                    now = time.monotonic()
+                with _defer_stop():
+                    process = subprocess.Popen(command, stdin=subprocess.PIPE if archive else subprocess.DEVNULL,
+                                               stdout=output, stderr=output)
+                start = time.monotonic()
+                with work.monitor(name, process) if work else nullcontext():
                     if archive:
-                        self.progress.show("input copy", archive.done, archive.total)
-                        if archive.failed:
-                            raise archive.refusal("failed")
-                        if now - archive.last > 90:
-                            raise archive.refusal("stalled for 90 seconds")
-                        if now - start > timeout:
-                            raise archive.refusal(f"exceeded its {timeout} second limit")
-                    if now - start > timeout or os.fstat(output.fileno()).st_size > MAX_OUTPUT:
-                        raise SupervisorError("Validation sandbox exceeded its time or output bound.")
-                    time.sleep(0.2)
+                        writer = threading.Thread(target=archive.write, args=(process.stdin,), daemon=True)
+                        writer.start()
+                    while process.poll() is None:
+                        if work and work.error:
+                            raise work.error
+                        self.heartbeat()
+                        now = time.monotonic()
+                        if archive:
+                            self.progress.show("input copy", archive.done, archive.total)
+                            if archive.failed:
+                                raise archive.refusal("failed")
+                            if now - archive.last > 90:
+                                raise archive.refusal("stalled for 90 seconds")
+                            if now - start > timeout:
+                                raise archive.refusal(f"exceeded its {timeout} second limit")
+                        if now - start > timeout or os.fstat(output.fileno()).st_size > MAX_OUTPUT:
+                            raise SupervisorError("Validation sandbox exceeded its time or output bound.")
+                        time.sleep(0.2)
                 if writer:
                     writer.join(timeout=2)
                     if writer.is_alive() or archive.failed or process.returncode or archive.done != archive.total:
                         raise archive.refusal("failed")
-                if work:
-                    work.check(failed=bool(process.returncode))
-                    if process.returncode == 43:
-                        raise InputRefused("Validation work space is not private and writable by the sandbox user.")
-                    if process.returncode not in {0, 41, 42}:
-                        raise InputRefused("Validation sandbox stopped unexpectedly. Check Docker and the 4 GiB memory limit.")
                 output.seek(0)
                 data = output.read(MAX_OUTPUT + 1)
-                if len(data) > MAX_OUTPUT:
-                    raise SupervisorError("Validation sandbox output exceeded its bound.")
+                _check_result(action, process.returncode, data)
                 return process.returncode, data
             finally:
                 # Only this invocation's named container is removed, including
                 # failed/expired requests. Never perform engine-wide cleanup.
-                try:
-                    subprocess.run(["docker", "rm", "--force", name], stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, timeout=30)
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-                    process.wait(timeout=30)
+                with _defer_stop():
+                    if process is not None:
+                        with suppress(OSError, subprocess.SubprocessError):
+                            if process.poll() is None:
+                                process.kill()
+                        with suppress(OSError, subprocess.SubprocessError):
+                            process.wait(timeout=5)
+                    _cleanup(name)
                     if writer and writer.is_alive():
                         writer.join(timeout=2)
 
@@ -575,7 +686,7 @@ class DockerSandbox:
             raise SupervisorError("The pinned image does not contain the approved harness and Python target.") from None
 
 
-def eligible_files(files, target, requirements):
+def eligible_files(files, target, requirements, uncertain=None):
     """Keep the full compatible inventory; never silently truncate versions."""
     tags = {tag for value in target["tags"] for tag in parse_tag(value)}
     constraints = {}
@@ -586,12 +697,18 @@ def eligible_files(files, target, requirements):
             constraints.setdefault(canonicalize_name(req.name), []).append(req.specifier)
     compatible = []
     for file in files:
-        if file.requires_python and Version(target["python"]) not in SpecifierSet(file.requires_python):
-            continue
         if any(not spec.contains(file.version, prereleases=True) for spec in constraints.get(file.normalized_name, [])):
             continue
         if file.artifact_kind == "wheel" and not tags.intersection(parse_wheel_filename(file.filename)[3]):
             continue
+        try:
+            if file.requires_python and Version(target["python"]) not in SpecifierSet(file.requires_python):
+                continue
+        except InvalidSpecifier:
+            # A transitive pin may still rule out this row. Never stage it.
+            if uncertain is None:
+                raise InputRefused("Cannot verify the inventory's Requires-Python constraint.") from None
+            uncertain.add(file.filename)
         compatible.append(file)
     wheels = {(f.normalized_name, f.version) for f in compatible if f.artifact_kind == "wheel"}
     # uv prefers a compatible wheel. Retain sdists only for versions that need
@@ -603,14 +720,21 @@ class _UnknownMetadata(SupervisorError):
     """uv can still try the full inventory when the walk cannot read a declaration."""
 
 
+class _MetadataLimit(InputRefused):
+    """Optional during the walk, mandatory for a selected input."""
+
+
+def _metadata_limit(label, count, limit, unit="bytes"):
+    if count > limit:
+        raise _MetadataLimit(f"Validation {label} exceeds its limit ({count} {unit}, {limit} {unit} allowed).")
+
+
 class _ZipReader(io.BufferedReader):
     # ZipFile reads the entire central directory before returning any entries.
     def read(self, size=-1):
         if size < 0:
             size = os.fstat(self.fileno()).st_size - self.tell()
-        if size > MAX_ZIP_DIRECTORY:
-            raise InputRefused("Validation ZIP directory exceeds its limit "
-                               f"({size} bytes needed, {MAX_ZIP_DIRECTORY} bytes allowed).")
+        _metadata_limit("ZIP directory", size, MAX_ZIP_DIRECTORY)
         return super().read(size)
 
 
@@ -619,25 +743,39 @@ class _TarMember(tarfile.TarInfo):
     def frombuf(cls, *args):
         # tarfile reads extended headers before yielding the ordinary member.
         item = super().frombuf(*args)
-        if item.size < 0 or item.type == tarfile.GNUTYPE_SPARSE or (not item.isfile() and item.size > 65536):
-            raise _UnknownMetadata("Invalid or oversized source archive header.")
+        if item.size < 0 or item.type == tarfile.GNUTYPE_SPARSE:
+            raise tarfile.ReadError("Unsupported source archive header.")
+        if not item.isfile():
+            _metadata_limit("source archive header", item.size, 65536)
         return item
+
+
+class _TarReader:
+    """Count the decompressor's output, including records tarfile never yields."""
+
+    def __init__(self, stream, heartbeat):
+        self.stream, self.heartbeat, self.total = stream, heartbeat, 0
+
+    def read(self, size):
+        self.heartbeat()
+        data = self.stream.read(min(size, MAX_EXPANDED_SDIST + 1 - self.total))
+        self.total += len(data)
+        _metadata_limit("source tar expansion", self.total, MAX_EXPANDED_SDIST)
+        return data
 
 
 @contextmanager
 def _zip(path):
     with _ZipReader(io.FileIO(path)) as stream, zipfile.ZipFile(stream) as archive:
-        count = len(archive.infolist())
-        if count > 100000:
-            raise InputRefused(f"Validation ZIP directory exceeds its entry limit ({count} entries, 100000 allowed).")
+        _metadata_limit("ZIP directory", len(archive.infolist()), 100000, "entries")
         yield archive
 
 
 def _member(path, filename, limit, heartbeat):
     """Read one top-level distribution's metadata, never extract its tree."""
     def accept(name):
-        parts = name.split("/")
-        return (len(parts) == 2 and parts[1] == filename and parts[0] not in {"..", ".", ""}
+        parts = [part for part in name.split("/") if part not in {"", "."}]
+        return (not name.startswith("/") and ".." not in parts and len(parts) == 2 and parts[1] == filename
                 and (filename != "METADATA" or parts[0].endswith(".dist-info")))
 
     content = None
@@ -648,26 +786,30 @@ def _member(path, filename, limit, heartbeat):
                 raise _UnknownMetadata("Distribution metadata is ambiguous.")
             if matches:
                 item = matches[0]
-                if (item.file_size > limit or item.compress_size > 2 * limit
-                        or item.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
-                        or item.flag_bits & 1):
-                    raise _UnknownMetadata("Distribution metadata is unsupported or exceeded its bound.")
+                _metadata_limit("distribution metadata", item.file_size, limit)
+                _metadata_limit("compressed metadata", item.compress_size, 2 * limit)
+                if item.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED} or item.flag_bits & 1:
+                    raise NotImplementedError("Distribution metadata is unsupported.")
                 with archive.open(item) as stream:
                     content = stream.read(limit + 1)
     else:
-        mode = "r:gz" if path.name.endswith(".tar.gz") else "r:bz2"
-        with tarfile.open(path, mode, tarinfo=_TarMember) as archive:
-            expanded = 0
-            for count, item in enumerate(archive):
-                heartbeat()
-                expanded += item.size
-                if count >= 10000 or item.size < 0 or expanded > MAX_EXPANDED_SDIST:
-                    raise _UnknownMetadata("Source distribution expansion exceeded its bound.")
-                if accept(item.name):
-                    if content is not None or not item.isfile() or item.size > limit:
-                        raise _UnknownMetadata("Source distribution metadata is ambiguous or invalid.")
-                    with archive.extractfile(item) as stream:
-                        content = stream.read(limit + 1)
+        decompress = gzip.open if path.name.endswith(".tar.gz") else bz2.open
+        with decompress(path, "rb") as stream:
+            reader = _TarReader(stream, heartbeat)
+            with tarfile.open(fileobj=reader, mode="r|", tarinfo=_TarMember, bufsize=65536) as archive:
+                for count, item in enumerate(archive, 1):
+                    _metadata_limit("source tar", count, 10000, "members")
+                    if accept(item.name):
+                        if content is not None or not item.isfile():
+                            raise _UnknownMetadata("Source distribution metadata is ambiguous or invalid.")
+                        _metadata_limit("distribution metadata", item.size, limit)
+                        with archive.extractfile(item) as member:
+                            content = member.read(limit + 1)
+            # tarfile stops at the first end marker. Charge trailing padding too.
+            while reader.read(65536):
+                pass
+    if content is not None:
+        _metadata_limit("distribution metadata", len(content), limit)
     return content
 
 
@@ -680,8 +822,13 @@ def static_build_requirements(path, heartbeat=lambda: None):
     if not isinstance(build, dict):
         raise _UnknownMetadata("Invalid source distribution build requirements.")
     values = build.get("requires", ["setuptools>=40.8.0"])
-    if not isinstance(values, list) or len(values) > 100 or not all(isinstance(v, str) and len(v) <= 1024 for v in values):
+    if not isinstance(values, list):
         raise _UnknownMetadata("Invalid source distribution build requirements.")
+    _metadata_limit("build requirements", len(values), 100, "requirements")
+    for value in values:
+        if not isinstance(value, str):
+            raise _UnknownMetadata("Invalid source distribution build requirements.")
+        _metadata_limit("build requirement", len(value), 1024, "characters")
     return values
 
 
@@ -708,7 +855,7 @@ def _newest(files, specs):
     matches = [v for v in versions if all(spec.contains(v, prereleases=True) for spec in specs)]
     if not any(spec.prereleases for spec in specs):
         matches = [v for v in matches if not v.is_prerelease] or matches
-    chosen = max(matches)
+    chosen = max(matches, default=None)
     return [file for file in files if Version(file.version) == chosen]
 
 
@@ -719,8 +866,9 @@ def _check_count(count, limit):
 
 
 class InputPool:
-    def __init__(self, registry, root, files, docker_root):
+    def __init__(self, registry, root, files, docker_root, uncertain=()):
         self.registry, self.root, self.files = registry, root, files
+        self.uncertain = uncertain
         self.budget = registry.input_budget = InputBudget(root, [], docker_root)
         self.sizes, self.metadata = {}, {}
         self.requirement_count = 0
@@ -728,6 +876,8 @@ class InputPool:
     def fetch(self, files):
         missing = [f for f in files if f.filename not in self.sizes]
         _check_count(len(self.sizes) + len(missing), MAX_FILES)
+        if any(f.filename in self.uncertain for f in missing):
+            raise InputRefused("Cannot verify the inventory's Requires-Python constraint.")
         self.budget.reserve(missing)
         for file in missing:
             size = self.registry.download(file, self.root / file.filename)
@@ -797,11 +947,13 @@ class InputPool:
             # Re-read a changed parent's requirements before fetching any
             # newly discovered children. Its old pins may no longer apply.
             replacements = {name: rows for name, rows in chosen.items()
-                            if name in current and rows != current[name]}
+                            if rows and name in current and rows != current[name]}
             if replacements:
                 self.fetch([file for rows in replacements.values() for file in rows])
                 current.update(replacements)
                 continue
+            if not all(chosen.values()):
+                return self.files
             selected = first + [f for name, rows in chosen.items() if name not in packages for f in rows]
             if chosen == current:
                 return selected
@@ -814,22 +966,26 @@ class InputPool:
         # leaves the same compatible inventory for uv as before.
         try:
             files = self.narrow(packages, markers, runtime, build)
-        except (_UnknownMetadata, ValueError, KeyError, TypeError, RecursionError, zipfile.BadZipFile, tarfile.TarError,
-                EOFError, NotImplementedError, zlib.error):
+        except (_UnknownMetadata, _MetadataLimit, ValueError, KeyError, TypeError, RecursionError,
+                zipfile.BadZipFile, tarfile.TarError, EOFError, NotImplementedError, zlib.error):
             files = self.files
         self.fetch(files)
         return files
 
-    def check_install(self, selection):
-        expanded = 0
+    def check_install(self, selection, documents):
+        expanded = None
         for file in selection:
             self.registry.heartbeat()
             path = self.root / file.filename
-            if file.artifact_kind == "wheel" and zipfile.is_zipfile(path):
+            if file.artifact_kind == "sdist":
+                expanded = expanded or 0
+            elif zipfile.is_zipfile(path):
                 with _zip(path) as archive:
-                    expanded += sum(item.file_size for item in archive.infolist())
-        if expanded or any(f.artifact_kind == "sdist" for f in selection):
-            self.budget.check_install(sum(self.sizes[f.filename] for f in selection), expanded)
+                    expanded = (expanded or 0) + sum(item.file_size for item in archive.infolist())
+        inputs = sum(self.sizes[f.filename] for f in selection)
+        if expanded is not None:
+            inputs += sum(len(data.encode()) for data in documents.values())
+        self.budget.check_install(inputs, expanded)
 
     def clear(self):
         for filename in self.sizes:
@@ -860,22 +1016,29 @@ def parse_lock(text):
         if req.url or req.marker or len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version:
             raise SupervisorError("Resolved lock is not exactly version-pinned.")
         name = canonicalize_name(req.name)
-        if name in entries or len(entries) >= 500:
+        if name in entries or len(entries) >= 500 or len(str(req)) > 1024:
             raise SupervisorError("Resolved lock has duplicate or unbounded entries.")
         entries[name] = (str(req), specs[0].version)
     return entries
 
 
 def resolved_selection(output, files, roots):
-    lines = [line[len("SANDBOX_LOCK="):] for line in output.decode("utf-8").splitlines() if line.startswith("SANDBOX_LOCK=")]
-    if len(lines) != 1:
-        raise SupervisorError("Sandbox did not return one unambiguous resolution.")
-    locks = json.loads(lines[0])
-    if set(locks) != {"runtime", "build"} or not all(isinstance(value, str) for value in locks.values()):
-        raise SupervisorError("Sandbox returned an invalid resolution.")
-    runtime, build = parse_lock(locks["runtime"]), parse_lock(locks["build"])
+    try:
+        lines = [line.removeprefix("SANDBOX_LOCK=") for line in output.decode().splitlines()
+                 if line.startswith("SANDBOX_LOCK=")]
+        if len(lines) != 1:
+            raise SupervisorError("Sandbox did not return one unambiguous resolution.")
+        locks = json.loads(lines[0])
+        if (not isinstance(locks, dict) or locks.keys() != {"runtime", "build"}
+                or not all(isinstance(value, str) for value in locks.values())):
+            raise ValueError()
+        runtime, build = parse_lock(locks["runtime"]), parse_lock(locks["build"])
+    except (ValueError, RecursionError):
+        raise SupervisorError("Sandbox returned an invalid resolution.") from None
     if not set(roots) <= set(runtime):
         raise SupervisorError("Resolved lock omitted a candidate root.")
+    if any(runtime[name][1] != build[name][1] for name in runtime.keys() & build.keys()):
+        raise SupervisorError("Resolved locks disagree on a version.")
     selected, written = {}, {}
     for key, entries in (("runtime", runtime), ("build", build)):
         pinned = []
@@ -892,10 +1055,10 @@ def resolved_selection(output, files, roots):
 
 
 def execute(registry, claim, sandbox_factory=DockerSandbox):
-    plan = claim.plan
-    policy = PackageValidationDefinition.model_validate(plan["policy"])
-    resolved, transcript, ready = None, hashlib.sha256(), False
+    resolved, transcript = None, hashlib.sha256()
     try:
+        plan = claim.plan
+        policy = PackageValidationDefinition.model_validate(plan["policy"])
         # Inside the reporting block: a supervisor the registry does not
         # approve, or an image that cannot be had, ends the attempt at once
         # instead of holding it until its lease runs out.
@@ -903,17 +1066,17 @@ def execute(registry, claim, sandbox_factory=DockerSandbox):
         if hasattr(sandbox, "progress"):
             registry.progress = sandbox.progress
         target = sandbox.target()
-        ready = True
         roots = [name + ("[" + ",".join(policy.extras[name]) + "]" if policy.extras.get(name) else "") for name in plan["roots"]]
         runtime_in = roots + list(policy.validation_requirements)
         build_in = list(policy.build_requirements)
-        files = []
+        files, uncertain = [], set()
         for name in sorted(set(plan["packages"]) | set(plan["external"])):
             registry.heartbeat()
             inventory = tolerant.read(PackageValidationFilesResponse, registry.attempt("GET", "/projects/" + quote(name, safe="")))
+            registry.heartbeat()
             if any(file.normalized_name != name for file in inventory.files):
                 raise SupervisorError("Registry returned an input for another project.")
-            files.extend(eligible_files(inventory.files, target, runtime_in + build_in))
+            files.extend(eligible_files(inventory.files, target, runtime_in + build_in, uncertain))
             _check_count(len(files), MAX_INVENTORY)
         if len({file.filename for file in files}) != len(files):
             raise SupervisorError("Compatible dependency inventory contains duplicate filenames.")
@@ -927,7 +1090,7 @@ def execute(registry, claim, sandbox_factory=DockerSandbox):
             root = Path(directory)
             allowed = set(plan["external"])
             with _staging():
-                pool = InputPool(registry, root, files, getattr(sandbox, "docker_root", None))
+                pool = InputPool(registry, root, files, getattr(sandbox, "docker_root", None), uncertain)
                 files = pool.prepare(plan["packages"], target.get("markers"), runtime_in, build_in)
             # Only uv's selected sdists can add tools to the actual build lock.
             # Pin their static tools and resolve again until the
@@ -937,40 +1100,53 @@ def execute(registry, claim, sandbox_factory=DockerSandbox):
             for _ in range(8):
                 build_inputs = tuple(sorted(set(build_in)))
                 if build_inputs in seen_build_inputs:
-                    raise SupervisorError("Source selection and build requirements did not converge.")
+                    raise DependencyFailure("Source selection and build requirements did not converge.")
                 seen_build_inputs.add(build_inputs)
                 docs = {"runtime.in": "\n".join(runtime_in) + "\n", "build.in": "\n".join(build_inputs) + "\n"}
                 while True:
                     with _staging(), sandbox.volume([root / file.filename for file in files], docs) as volume:
                         code, output = sandbox.run("resolve", volume, timeout=policy.timeout_seconds)
+                        _check_result("resolve", code, output)
                         transcript.update(output)
-                    if not code:
-                        break
-                    if len(files) == len(pool.files):
-                        raise SupervisorError("Offline dependency resolution failed; check declarations, tools and target compatibility.")
+                    registry.heartbeat()
+                    full = len(files) == len(pool.files)
+                    if code == 0:
+                        try:
+                            selection, locks, runtime, build = resolved_selection(output, files, plan["roots"])
+                            break
+                        except SupervisorError:
+                            if full:
+                                raise
+                    elif full:
+                        raise DependencyFailure("Offline dependency resolution failed. "
+                                                "Check declarations, tools and target compatibility.")
                     files = pool.files
                     try:
                         with _staging():
                             pool.fetch(files)
                     except InputRefused as error:
-                        raise InputRefused("The narrowed inputs did not resolve and the full inventory does not fit "
-                                           f"this runner. Pin the versions in the validation policy. {error}") from None
-                selection, locks, runtime, build = resolved_selection(output, files, plan["roots"])
+                        raise InputRefused("The narrowed inputs did not resolve. "
+                                           f"Pin the versions in the validation policy. {error}") from None
                 selected_build_inputs = set(policy.build_requirements)
                 for file in selection:
                     if file.artifact_kind != "sdist":
                         continue
-                    for value in static_build_requirements(root / file.filename, registry.heartbeat):
-                        req = Requirement(value)
-                        if req.url or canonicalize_name(req.name) not in allowed:
-                            raise SupervisorError("A selected source distribution needs an undeclared external build dependency.")
-                        selected_build_inputs.add(value)
+                    try:
+                        for value in static_build_requirements(root / file.filename, registry.heartbeat):
+                            req = Requirement(value)
+                            if req.url or canonicalize_name(req.name) not in allowed:
+                                raise DependencyFailure("A selected source distribution needs an undeclared "
+                                                        "external build dependency.")
+                            selected_build_inputs.add(value)
+                    except (_UnknownMetadata, tomllib.TOMLDecodeError, UnicodeDecodeError, InvalidRequirement):
+                        raise DependencyFailure("A selected source distribution has invalid build metadata.") from None
                 if selected_build_inputs == set(build_inputs):
                     break
                 build_in = sorted(selected_build_inputs)
             else:
-                raise SupervisorError("Source selection and build requirements did not converge.")
-            pool.check_install(selection)
+                raise DependencyFailure("Source selection and build requirements did not converge.")
+            docs.update({"runtime.lock": locks["runtime"], "build.lock": locks["build"], "imports.json": json.dumps(policy.imports)})
+            pool.check_install(selection, docs)
             request = ResolvePackageGateBody(plan_digest=claim.plan_digest, files=selection,
                 runtime_requirements=runtime, build_requirements=build)
             resolved = tolerant.read(PackageValidationResolvedResponse, registry.attempt("POST", "/resolve", request.model_dump(mode="json")))
@@ -978,11 +1154,12 @@ def execute(registry, claim, sandbox_factory=DockerSandbox):
                 raise SupervisorError("Registry returned a resolution for another attempt.")
             # Fresh input volume and fresh container: rejected versions, unrelated
             # files and metadata caches from resolution cannot affect validation.
-            docs.update({"runtime.lock": locks["runtime"], "build.lock": locks["build"], "imports.json": json.dumps(policy.imports)})
             with sandbox.volume([root / file.filename for file in selection], docs) as volume:
                 pool.clear()
                 code, output = sandbox.run("install", volume, timeout=policy.timeout_seconds)
+                _check_result("install", code, output)
                 transcript.update(output)
+            registry.heartbeat()
             checks = {check: ("passed" if code == 0 or (check == "install" and code == 42) else "failed") for check in policy.checks}
             result = ReportPackageValidationBody(gate_digest=resolved.gate_digest, checks=checks,
                 outcome="passed" if code == 0 else "failed", exit_code=max(0, min(255, code)),
@@ -996,18 +1173,19 @@ def execute(registry, claim, sandbox_factory=DockerSandbox):
         # Revoked/stale attempts may reject this receipt and expire recoverably.
         try:
             if resolved is None:
-                # A supervisor that could not start, or that refuses inputs beyond
-                # this runner's bounds, is named as that, not as the package's dependencies.
-                unavailable = not ready or isinstance(exc, (InputRefused, subprocess.SubprocessError))
-                registry.attempt("POST", "/fail-resolution",
-                                 {"reason": "validation_supervisor_unavailable"} if unavailable else {})
+                body = {} if isinstance(exc, DependencyFailure) else {"reason": "validation_supervisor_unavailable"}
+                registry.attempt("POST", "/fail-resolution", body)
             else:
+                if isinstance(exc, InputRefused):
+                    transcript.update(exc.output)
                 result = ReportPackageValidationBody(gate_digest=resolved.gate_digest,
                     checks={check: "failed" for check in policy.checks}, outcome="failed", exit_code=1,
                     evidence_digest=transcript.hexdigest(), failure_code="sandbox_failed")
                 registry.attempt("POST", "/report", result.model_dump(mode="json"))
         except Exception:
             pass
+        if not isinstance(exc, _REPORTED):
+            raise SupervisorError("Validation supervisor failed while processing the attempt.") from None
         raise
 
 
