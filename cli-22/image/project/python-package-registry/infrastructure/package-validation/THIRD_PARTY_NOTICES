@@ -1,0 +1,34 @@
+Third-party software in the BuildBarrel package validation image
+
+This image is built from infrastructure/package-validation/Dockerfile. It holds
+software from three origins. Each keeps its own licence; the BuildBarrel
+registry client's licence at /opt/buildbarrel/LICENSE covers only the two client
+files named below and grants nothing for the rest.
+
+1. The BuildBarrel registry client's validation harness
+   Files: /opt/buildbarrel/sandbox.py, /opt/buildbarrel/supervisor.py
+   Licence: /opt/buildbarrel/LICENSE
+
+2. uv, copied as the single program /usr/local/bin/uv
+   Version: 0.11.28, from the image
+   ghcr.io/astral-sh/uv@sha256:5c3ab83183a73c5d319a77009eb425b60d5bb937f339fb7876788ebf567baf48
+   Copyright (c) 2025 Astral Software Inc.
+   Source: https://github.com/astral-sh/uv/tree/0.11.28
+   Licence: MIT or Apache-2.0, at your choice. Both texts are in
+   /opt/buildbarrel/licenses/uv/.
+   The program is compiled together with other open-source Rust libraries,
+   each under its own licence. Their names and exact versions are in the file
+   Cargo.lock of the source above. This image carries no copy of their licence
+   texts beyond the two above.
+
+3. The Python base image, inherited whole
+   python@sha256:57cd7c3a7a273101a6485ba99423ee568157882804b1124b4dd04266317710de
+   CPython 3.12.13 on Debian 13 (trixie).
+   CPython's licence is /usr/local/lib/python3.12/LICENSE.txt.
+   Each Debian package keeps its copyright file under /usr/share/doc/<package>/
+   and the common licence texts under /usr/share/common-licenses/. Debian
+   publishes the corresponding sources at https://sources.debian.org/.
+
+Nothing else is added: the recipe installs no Python package. Packages that a
+validation installs while it runs come from the registry being validated and
+are not part of this image.

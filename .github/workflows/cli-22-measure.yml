@@ -1,0 +1,35 @@
+name: Measure CLI-22 validation
+
+"on":
+  push:
+    branches: ["cli-22-*"]
+  workflow_dispatch:
+    inputs:
+      requirement:
+        description: Public PyPI requirement for the probe
+        required: true
+        type: string
+        default: "torch>=2.5,<3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-22-measure
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: false
+      - name: Validate the probe and summarize the run
+        env:
+          REQUIREMENT: ${{ inputs.requirement || 'torch>=2.5,<3' }}
+        run: bash cli-22/run.sh "$REQUIREMENT"

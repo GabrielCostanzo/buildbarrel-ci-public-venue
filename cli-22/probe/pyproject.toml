@@ -1,0 +1,12 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cli22-probe"
+version = "1.0"
+requires-python = ">=3.12"
+dependencies = ["torch>=2.5,<3"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cli22_probe"]

@@ -1,0 +1,77 @@
+BuildBarrel registry client licence
+Terms dated 2026-10-21
+
+Copyright (c) 2026 Gabriel Nere Costanzo. All rights reserved.
+
+The Holder is Gabriel Nere Costanzo. The Software is the Holder's files in
+registry-cli, package-registry-models, runtime-observability and
+runtime-secrets, including copies installed from wheels and files supplied
+in validation images. Third-party software keeps its own terms. This
+licence grants no rights to the registry server, web application, practice
+workspaces or generated workflow text, or to a hosted account.
+
+1. A BuildBarrel registry is a service running the BuildBarrel registry
+   server that the Holder runs or permits another operator to run. "You"
+   means an individual or organisation. Anyone may download and install the
+   Software to evaluate BuildBarrel, prepare to use it or request access.
+   You may run it to sign in to or request access to a BuildBarrel
+   registry, and otherwise solely to work with a BuildBarrel registry whose
+   operator permits your use, including through continuous integration.
+
+2. You may act through employees, contractors and hosted service providers
+   working for you under these terms. Each organisation using the Software,
+   including an affiliate, receives its own permissions under this licence.
+
+3. For the uses in clause 1, you may make installation copies and keep
+   copies in build artefacts, container images, mirrors, caches and backups,
+   including those hosted for you, with access limited to you and people
+   acting for you under clause 2. Offering copies to anyone who registers
+   or pays counts as public distribution for this clause. Public
+   distribution is permitted only as follows:
+   (a) The operator of a BuildBarrel registry may serve from that registry
+       the unmodified wheels built with its currently running deployment,
+       including to people who have not signed in or been granted access.
+   (b) You may retain unmodified copies, including downloaded wheels, in
+       the caches or artefacts of your continuous integration runs that
+       use the Software as permitted by clause 1, and make them available
+       as part of running, reproducing or inspecting those runs. This
+       permission does not allow you to use those copies to provide a
+       package index or other download service for obtaining the Software
+       independently of those runs.
+   (c) You may copy and redistribute unchanged validation images published
+       by the Holder.
+   Every distributed copy must be accompanied by this complete licence and
+   its copyright notice; recipients receive permissions directly from the
+   Holder under it. Installing, unpacking and byte-compiling without
+   changing source code do not count as modification.
+
+4. You may inspect, test and analyse the Software, including by automated
+   tools and benchmarks, to evaluate, use or secure it for clause 1's
+   purposes. You may privately fix defects for those purposes, but not
+   create a port or a separate client or server. You may share those fixes
+   only with people acting for you under clause 2, keeping notices and
+   identifying changes. Except as allowed above, you may not use, copy,
+   distribute, sell, sublicense, modify or port the Software, or reuse its
+   code in another client, server or product. These limits do not restrict
+   rights the law does not let this licence exclude or independently
+   written software that contains none of the Software.
+
+5. This text governs copies received with it; later terms do not replace
+   it for those copies. These permissions continue unless ended under
+   clause 6, and a transfer of copyright does not change permissions
+   already granted.
+
+6. The Holder may end your permissions by written notice if you materially
+   breach these terms and do not cure the breach within 30 days after
+   receiving written notice describing it. On termination, stop using and
+   distributing the Software and delete copies under your control, except
+   copies required by law or in routine backups, which may be retained
+   without use or distribution. Complying recipients' direct permissions
+   are unaffected. The limits in clause 4, notice requirements and clause 7
+   continue after termination.
+
+7. To the extent the law allows, the Software is provided "as is", without
+   warranty of any kind. To the same extent, the Holder is not liable for
+   damages arising from the Software or its use.
+
+All rights not granted here are reserved.
